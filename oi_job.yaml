@@ -1,0 +1,2027 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: OI Job Lambda Function with Conditional Logic, Unzipping, Timestamping, and EventBridge Cron Trigger
+
+Parameters:
+  SourceBucketName:
+    Type: String
+    Default: 's3sftp-archive-final-records'
+    Description: Source S3 bucket for subdirectories or folder list.
+  FolderList:
+    Type: String
+    Description: Comma-separated list of folders to process (e.g., CRAG,IBM,DHL).
+  ArchiveBucketName:
+    Type: String
+    Description: Archive bucket to store renamed encrypted copies of files.
+  DestinationBuckets:
+    Type: String
+    Description: Comma-separated list of destination buckets for Datasage (dest1,
+      dest2, dest3).
+  NamePatterns:
+    Type: String
+    Description: |
+      Comma-separated list of patterns to match file names (filenamepattern, conventionA, conventionB).
+      Supports both regex patterns and wildcard patterns automatically:
+      - Regex patterns: "P\d\.pdf", ".*\.csv"
+      - Wildcard patterns: "temp*.yml", "*.pdf", "report-???.csv"
+  CronScheduleExpression:
+    Type: String
+    Default: cron(0/1 * * * ? *)
+    Description: Cron schedule expression used for EventBridge rule cleanup logic.
+  TempBucket:
+    Type: String
+    Description: Temporary S3 bucket for unmatched files.
+  SNSTopicARN:
+    Type: String
+    Description: SNS topic for notification when files don't match naming conventions.
+  HardCodedEncryptedBucket:
+    Type: String
+    Description: Hardcoded bucket to search for encrypted versions of files.
+  JMPShareBucket:
+    Type: String
+    Description: Bucket to upload decrypted files (JMP Share).
+  ProcessingPriority:
+    Type: String
+    Default: 'ADVANCED_ROUTING_RULES'
+    AllowedValues: ['ADVANCED_ROUTING_RULES', 'FOLDER_MAPPING', 'NAME_PATTERN']
+    Description: |
+      Determines the order in which processing methods are executed when multiple methods are configured.
+      Only used when 2 or more processing methods are configured.
+      All methods will be executed in a single Lambda invocation, in priority order.
+      Default priority order if not specified:
+      ADVANCED_ROUTING_RULES (1) -> FOLDER_MAPPING (2) -> NAME_PATTERN (3)
+  AdvancedRoutingRules:
+    Type: String
+    Default: "{}"
+    Description: |
+      JSON string defining advanced routing rules for all routing scenarios.
+      When using this parameter, only ProcessingPriority is considered for determining execution order.
+
+      Format:
+      {
+        "FOLDER_NAME": {
+          "fileTypes": ["pattern1", "pattern2"],  // Required - Can be wildcard patterns, regex patterns, or file extensions
+          "destinations": ["bucket1", "bucket2"],  // Required
+          "timestamp": true,  // Optional, default false
+          "notifications_arn": "arn:aws:sns:region:account:topic1,arn:aws:sns:region:account:topic2",  // Optional, comma-separated list of ARNs
+          "Zip": true,  // Optional, default false
+          "ZipType": "tar",  // Optional, default "zip"
+          "Unzipped": true  // Optional, default false
+        }
+      }
+
+      Example with optional fields:
+      {"AMARI":{"fileTypes":[".yml",".txt"],"destinations":["bucket1","bucket2"],"timestamp":true,"notifications_arn":"arn:aws:sns:region:account:topic"},
+       "DHL":{"fileTypes":[".pdf"],"destinations":["bucket3"],"timestamp":false}}
+  FolderMappingConfig:
+    Type: String
+    Default: "{}"
+    Description: |
+      JSON string for folder-to-bucket mapping with pattern matching.
+      When using this parameter, only ProcessingPriority is considered for determining execution order.
+
+      Format:
+      {
+        "FOLDER1:pattern1": "bucket1,bucket2",  // pattern can be wildcard or regex
+        "FOLDER2:pattern2": "bucket3"
+      }
+
+      For One-to-Many routing with pattern matching:
+      {"CRAG:.*\.pdf":"bucket1,bucket2,bucket3"}
+
+      For Many-to-One routing with pattern matching:
+      {"CRAG:.*":"bucket1","IBM:.*":"bucket1","DHL:.*":"bucket1"}
+  GlobalSNSTopicARN:
+    Type: String
+    Default: ""
+    Description: |
+      SNS topic ARN for global notifications for folder mapping and advanced routing processing.
+      This is separate from the SNSTopicARN parameter which is used for name pattern (convention approach) notifications.
+
+
+Resources:
+  OIJobLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: index.lambda_handler
+      Role: arn:aws-us-gov:iam::533357214407:role/LambdaExecutionRole
+      Runtime: python3.11
+      Timeout: 180
+      Code:
+        ZipFile: |
+          import boto3
+          import os
+          import re
+          import zipfile
+          import tarfile
+          import logging
+          import json
+          from datetime import datetime, timedelta
+          from io import BytesIO
+          from typing import Dict, List, Any, Optional
+
+          # Configure logging
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          # Initialize boto3 clients
+          s3_client = boto3.client('s3')
+          sns_client = boto3.client('sns')
+          eventbridge_client = boto3.client('events')
+          dynamodb_client = boto3.client('dynamodb')
+
+          def send_notification(subject, message, topic_arn):
+              """Send SNS notification."""
+              try:
+                  if not topic_arn:
+                      logger.warning("SNS topic ARN not provided")
+                      return
+
+                  sns_client.publish(
+                      TopicArn=topic_arn,
+                      Subject=subject,
+                      Message=message
+                  )
+                  logger.info(f"Notification sent to {topic_arn}: {subject}")
+              except Exception as e:
+                  logger.error(f"Error sending notification: {e}")
+
+          def rename_file_with_timestamp(file_name):
+              """Rename file with timestamp."""
+              base_name, extension = os.path.splitext(file_name)
+              timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+              return f"{base_name}_{timestamp}{extension}"
+
+          def find_encrypted_file(file_name, encrypted_bucket):
+              """Find encrypted version of file using recursive search."""
+              try:
+                  base_name = os.path.splitext(os.path.basename(file_name))[0]
+                  encrypted_extensions = ['.pgp', '.gpg']
+                  logger.info(f"Searching for encrypted version of {base_name} in bucket {encrypted_bucket}")
+
+                  paginator = s3_client.get_paginator('list_objects_v2')
+                  for response in paginator.paginate(Bucket=encrypted_bucket):
+                      for item in response.get('Contents', []):
+                          key = item['Key']
+                          if any(key.endswith(ext) for ext in encrypted_extensions) and base_name in key:
+                              logger.info(f"Found encrypted file: {key}")
+                              return key
+
+                  logger.warning(f"No encrypted file found for {file_name} in {encrypted_bucket}")
+                  return None
+              except Exception as e:
+                  logger.error(f"Error during recursive search: {e}")
+                  return None
+
+          def upload_to_archive_bucket_preserving_structure(file_content, file_key, archive_bucket):
+              """Upload encrypted file to archive bucket preserving structure."""
+              try:
+                  folder_structure = '/'.join(file_key.split('/')[:-1])
+                  timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+                  base_name, extension = os.path.splitext(file_key.split('/')[-1])
+                  new_key = f"{folder_structure}/{base_name}_{timestamp}{extension}"
+                  s3_client.upload_fileobj(BytesIO(file_content), archive_bucket, new_key)
+                  logger.info(f"Uploaded encrypted file to archive bucket with key: {new_key}")
+                  return new_key
+              except Exception as e:
+                  logger.error(f"Error uploading to archive bucket: {e}")
+                  raise
+
+          def locate_subdirectory(bucket_name, folder_name):
+              """Locate the folder or subdirectory to determine the correct prefix."""
+              if not folder_name:
+                  logger.info(f"No folder name specified, processing entire bucket: {bucket_name}")
+                  return ""
+
+              try:
+                  logger.info(f"Searching for folder or subdirectory '{folder_name}' in bucket '{bucket_name}'")
+
+                  # First, check if the folder exists as a direct prefix
+                  # This handles cases where the folder is a top-level folder or has a known path
+                  direct_prefixes_to_check = [
+                      f"{folder_name}/",  # Top-level folder
+                      f"{folder_name}",   # Folder without trailing slash
+                  ]
+
+                  for prefix in direct_prefixes_to_check:
+                      try:
+                          # Check if this prefix exists by listing objects with this prefix
+                          paginator = s3_client.get_paginator('list_objects_v2')
+                          response_iterator = paginator.paginate(
+                              Bucket=bucket_name,
+                              Prefix=prefix,
+                              Delimiter='/',
+                              MaxItems=1
+                          )
+
+                          # If we get any response, the prefix exists
+                          for response in response_iterator:
+                              if 'Contents' in response or 'CommonPrefixes' in response:
+                                  logger.info(f"Located folder as direct prefix: {prefix}")
+                                  return prefix
+                      except Exception as e:
+                          logger.debug(f"Error checking direct prefix {prefix}: {e}")
+
+                  # If direct prefix check fails, search for the folder name in object keys
+                  # This is a fallback to maintain compatibility with existing behavior
+                  paginator = s3_client.get_paginator('list_objects_v2')
+                  for page in paginator.paginate(Bucket=bucket_name, Prefix=''):
+                      if 'Contents' in page:
+                          for obj in page['Contents']:
+                              # Check if the folder name is part of the path
+                              path_parts = obj['Key'].split('/')
+                              for i, part in enumerate(path_parts):
+                                  if part == folder_name and i < len(path_parts) - 1:
+                                      # Found the folder as part of a path
+                                      prefix = '/'.join(path_parts[:i+1]) + '/'
+                                      logger.info(f"Located folder: {folder_name} at {prefix}")
+                                      return prefix
+
+                              # Also check if the folder name is in the key (original behavior)
+                              if folder_name in obj['Key']:
+                                  logger.info(f"Located folder: {folder_name} at {obj['Key']} (partial match)")
+                                  return '/'.join(obj['Key'].split('/')[:-1]) + '/'
+
+                  logger.warning(f"Folder or subdirectory '{folder_name}' not found in bucket '{bucket_name}'")
+                  return None
+              except Exception as e:
+                  logger.error(f"Error locating subdirectory '{folder_name}' in bucket '{bucket_name}': {e}")
+                  return None
+
+          def extract_and_validate(file_name, file_content, destinations, name_patterns):
+              """Extract contents if file is an archive and validate against patterns."""
+              try:
+                  if file_name.endswith('.zip') or file_name.endswith('.tar'):
+                      logger.info(f"Extracting archive: {file_name}")
+
+                      # Update DynamoDB with extraction status - only for files that matched the pattern
+                      processing_table = os.getenv('PROCESSING_STATUS_TABLE')
+                      if processing_table:
+                          update_processing_status(
+                              file_name,
+                              'EXTRACTING',
+                              {
+                                  'source_file': file_name,
+                                  'archive_type': 'zip' if file_name.endswith('.zip') else 'tar',
+                                  'processing_type': 'extraction',
+                                  'timestamp': datetime.now().isoformat()
+                              }
+                          )
+
+                      # Track if any files matched conventionA
+                      convention_a_matched = False
+
+                      if file_name.endswith('.zip'):
+                          with zipfile.ZipFile(BytesIO(file_content)) as z:
+                              # Log the contents of the zip file for debugging
+                              file_list = [f for f in z.namelist() if not f.endswith('/')]
+                              logger.info(f"Zip archive contains {len(file_list)} files: {', '.join(file_list[:10])}")
+                              if len(file_list) > 10:
+                                  logger.info(f"...and {len(file_list) - 10} more files")
+
+                              # Process all files in the archive using our pattern matching system
+                              # Check each file individually against conventionA first, then conventionB if needed
+                              for extracted_file_name in z.namelist():
+                                  if not extracted_file_name.endswith('/'):
+                                      # Get the file content
+                                      extracted_content = z.read(extracted_file_name)
+                                      base_file_name = os.path.basename(extracted_file_name)
+
+                                      # Check if the file matches conventionA pattern
+                                      if len(name_patterns) > 1 and match_pattern(extracted_file_name, name_patterns[1]):
+                                          logger.info(f"File {extracted_file_name} in archive matches conventionA pattern: {name_patterns[1]}")
+                                          convention_a_matched = True
+
+                                          # Add timestamp to filename
+                                          timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                                          file_name_parts = os.path.splitext(base_file_name)
+                                          timestamped_file_name = f"{file_name_parts[0]}_{timestamp}{file_name_parts[1]}"
+
+                                          # Process conventionA match
+                                          if len(destinations) > 0:
+                                              upload_to_destination(timestamped_file_name, extracted_content, destinations[0], '')
+                                              logger.info(f"File {extracted_file_name} from archive matches conventionA, uploaded as {timestamped_file_name} to {destinations[0]}")
+
+                                              # Update DynamoDB with extraction status
+                                              if processing_table:
+                                                  update_processing_status(
+                                                      timestamped_file_name,
+                                                      'EXTRACTION_COMPLETED',
+                                                      {
+                                                          'source_bucket': os.getenv('SOURCE_BUCKET'),
+                                                          'source_file': file_name,
+                                                          'destination': f"{destinations[0]}/{timestamped_file_name}",
+                                                          'destination_bucket': destinations[0],
+                                                          'processing_type': 'name_pattern_extraction',
+                                                          'rule': f"conventionA: {name_patterns[1]}",
+                                                          'timestamp': datetime.now().isoformat(),
+                                                          'timestamp_applied': 'true',
+                                                          'parent_file': file_name
+                                                      }
+                                                  )
+                                      # Only check conventionB if this file didn't match conventionA
+                                      elif len(name_patterns) > 2 and match_pattern(extracted_file_name, name_patterns[2]):
+                                          logger.info(f"File {extracted_file_name} in archive matches conventionB pattern: {name_patterns[2]}")
+
+                                          # Add timestamp to filename
+                                          timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                                          file_name_parts = os.path.splitext(base_file_name)
+                                          timestamped_file_name = f"{file_name_parts[0]}_{timestamp}{file_name_parts[1]}"
+
+                                          # Process conventionB match
+                                          if len(destinations) > 1:
+                                              upload_to_destination(timestamped_file_name, extracted_content, destinations[1], '')
+                                              logger.info(f"File {extracted_file_name} from archive matches conventionB, uploaded as {timestamped_file_name} to {destinations[1]}")
+
+                                              # Update DynamoDB with extraction status
+                                              if processing_table:
+                                                  update_processing_status(
+                                                      timestamped_file_name,
+                                                      'EXTRACTION_COMPLETED',
+                                                      {
+                                                          'source_bucket': os.getenv('SOURCE_BUCKET'),
+                                                          'source_file': file_name,
+                                                          'destination': f"{destinations[1]}/{timestamped_file_name}",
+                                                          'destination_bucket': destinations[1],
+                                                          'processing_type': 'name_pattern_extraction',
+                                                          'rule': f"conventionB: {name_patterns[2]}",
+                                                          'timestamp': datetime.now().isoformat(),
+                                                          'timestamp_applied': 'true',
+                                                          'parent_file': file_name
+                                                      }
+                                                  )
+
+                              # We've already checked conventionB for each file individually in the loop above
+                              # No need for a separate loop for conventionB
+                      elif file_name.endswith('.tar'):
+                          with tarfile.open(fileobj=BytesIO(file_content)) as t:
+                              # Log the contents of the tar file for debugging
+                              file_list = [m.name for m in t.getmembers() if m.isfile()]
+                              logger.info(f"Tar archive contains {len(file_list)} files: {', '.join(file_list[:10])}")
+                              if len(file_list) > 10:
+                                  logger.info(f"...and {len(file_list) - 10} more files")
+
+                              # Process all files in the archive using our pattern matching system
+                              # Check each file individually against conventionA first, then conventionB if needed
+                              for member in t.getmembers():
+                                  if member.isfile():
+                                      member_name = member.name
+                                      base_file_name = os.path.basename(member_name)
+                                      extracted_content = t.extractfile(member).read()
+
+                                      # Check if the file matches conventionA pattern
+                                      if len(name_patterns) > 1 and match_pattern(member_name, name_patterns[1]):
+                                          logger.info(f"File {member_name} in archive matches conventionA pattern: {name_patterns[1]}")
+                                          convention_a_matched = True
+
+                                          # Add timestamp to filename
+                                          timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                                          file_name_parts = os.path.splitext(base_file_name)
+                                          timestamped_file_name = f"{file_name_parts[0]}_{timestamp}{file_name_parts[1]}"
+
+                                          # Process conventionA match
+                                          if len(destinations) > 0:
+                                              upload_to_destination(timestamped_file_name, extracted_content, destinations[0], '')
+                                              logger.info(f"File {member_name} from archive matches conventionA, uploaded as {timestamped_file_name} to {destinations[0]}")
+
+                                              # Update DynamoDB with extraction status
+                                              if processing_table:
+                                                  update_processing_status(
+                                                      timestamped_file_name,
+                                                      'EXTRACTION_COMPLETED',
+                                                      {
+                                                          'source_bucket': os.getenv('SOURCE_BUCKET'),
+                                                          'source_file': file_name,
+                                                          'destination': f"{destinations[0]}/{timestamped_file_name}",
+                                                          'destination_bucket': destinations[0],
+                                                          'processing_type': 'name_pattern_extraction',
+                                                          'rule': f"conventionA: {name_patterns[1]}",
+                                                          'timestamp': datetime.now().isoformat(),
+                                                          'timestamp_applied': 'true',
+                                                          'parent_file': file_name
+                                                      }
+                                                  )
+                                      # Only check conventionB if this file didn't match conventionA
+                                      elif len(name_patterns) > 2 and match_pattern(member_name, name_patterns[2]):
+                                          logger.info(f"File {member_name} in archive matches conventionB pattern: {name_patterns[2]}")
+
+                                          # Add timestamp to filename
+                                          timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                                          file_name_parts = os.path.splitext(base_file_name)
+                                          timestamped_file_name = f"{file_name_parts[0]}_{timestamp}{file_name_parts[1]}"
+
+                                          # Process conventionB match
+                                          if len(destinations) > 1:
+                                              upload_to_destination(timestamped_file_name, extracted_content, destinations[1], '')
+                                              logger.info(f"File {member_name} from archive matches conventionB, uploaded as {timestamped_file_name} to {destinations[1]}")
+
+                                              # Update DynamoDB with extraction status
+                                              if processing_table:
+                                                  update_processing_status(
+                                                      timestamped_file_name,
+                                                      'EXTRACTION_COMPLETED',
+                                                      {
+                                                          'source_bucket': os.getenv('SOURCE_BUCKET'),
+                                                          'source_file': file_name,
+                                                          'destination': f"{destinations[1]}/{timestamped_file_name}",
+                                                          'destination_bucket': destinations[1],
+                                                          'processing_type': 'name_pattern_extraction',
+                                                          'rule': f"conventionB: {name_patterns[2]}",
+                                                          'timestamp': datetime.now().isoformat(),
+                                                          'timestamp_applied': 'true',
+                                                          'parent_file': file_name
+                                                      }
+                                                  )
+
+                              # We've already checked conventionB for each file individually in the loop above
+                              # No need for a separate loop for conventionB
+
+                              # We've already handled conventionB matches above
+
+                      # Update DynamoDB with extraction completion status
+                      if processing_table:
+                          update_processing_status(
+                              file_name,
+                              'EXTRACTION_COMPLETED',
+                              {
+                                  'source_file': file_name,
+                                  'archive_type': 'zip' if file_name.endswith('.zip') else 'tar',
+                                  'destination_bucket': destinations[0] if convention_a_matched and len(destinations) > 0 else (destinations[1] if not convention_a_matched and len(destinations) > 1 else ''),
+                                  'processing_type': 'extraction',
+                                  'convention_a_matched': convention_a_matched,
+                                  'timestamp': datetime.now().isoformat()
+                              }
+                          )
+                  else:
+                      # This should not be called since non-archive files are moved to temp bucket
+                      logger.warning(f"extract_and_validate called on non-archive file: {file_name}")
+              except Exception as e:
+                  logger.error(f"Error extracting or validating file {file_name}: {e}")
+
+                  # Only update DynamoDB for errors on files that matched the pattern
+                  # This reduces noise in the DynamoDB table
+                  if match_pattern(file_name, name_patterns[0]):
+                      processing_table = os.getenv('PROCESSING_STATUS_TABLE')
+                      if processing_table:
+                          update_processing_status(
+                              file_name,
+                              'EXTRACTION_FAILED',
+                              {
+                                  'source_file': file_name,
+                                  'error': str(e),
+                                  'processing_type': 'extraction',
+                                  'timestamp': datetime.now().isoformat()
+                              }
+                          )
+                  raise
+
+          def match_pattern(file_name: str, pattern: str) -> bool:
+              """Match file name against pattern, automatically detecting pattern type."""
+              try:
+                  # Extract just the filename without the path for matching
+                  base_file_name = os.path.basename(file_name)
+                  folder_name = os.path.dirname(file_name).split('/')[-1] if os.path.dirname(file_name) else ""
+
+                  # Handle empty patterns
+                  if not pattern:
+                      logger.warning("Empty pattern provided to match_pattern")
+                      return False
+
+                  # Approach 1: File extension matching for patterns starting with dot
+                  if pattern.startswith('.') and len(pattern) > 1:
+                      file_ext = os.path.splitext(base_file_name)[1].lower()
+                      if file_ext == pattern.lower():
+                          logger.info(f"File {base_file_name} matches file extension {pattern}")
+                          return True
+
+                  # Approach 2: Wildcard pattern matching
+                  if '*' in pattern or '?' in pattern:
+                      # Convert wildcard to regex using helper function
+                      try:
+                          wildcard_regex = wildcard_to_regex(pattern)
+                          # Use re.search instead of re.match to be more flexible
+                          if re.search(wildcard_regex, base_file_name, re.IGNORECASE):
+                              if folder_name:
+                                  logger.info(f"File {base_file_name} matches pattern {pattern} for folder {folder_name}")
+                              else:
+                                  logger.info(f"File {base_file_name} matches pattern {pattern}")
+                              return True
+                      except re.error as e:
+                          logger.warning(f"Wildcard conversion error: {e}. Trying other approaches.")
+
+                  # Approach 3: Direct regex match
+                  try:
+                      # Try to use the pattern directly as a regex
+                      # Add anchors if they're not already there
+                      regex_pattern = pattern
+                      if not regex_pattern.startswith('^'):
+                          regex_pattern = f"^{regex_pattern}"
+                      if not regex_pattern.endswith('$'):
+                          regex_pattern = f"{regex_pattern}$"
+
+                      if re.search(regex_pattern, base_file_name, re.IGNORECASE):
+                          logger.info(f"File {base_file_name} matches regex pattern {pattern}")
+                          return True
+                  except re.error as e:
+                      logger.warning(f"Regex error with pattern {pattern}: {e}. Trying alternative approaches.")
+
+                  # Approach 4: Simple substring matching as a last resort
+                  # Only use this for non-wildcard, non-regex patterns
+                  if '*' not in pattern and '?' not in pattern and '\\' not in pattern:
+                      # For simple patterns, just check if the pattern is in the filename
+                      if pattern and pattern.lower() in base_file_name.lower():
+                          logger.info(f"File {base_file_name} matches simple substring {pattern}")
+                          return True
+
+                  # No match found after trying all approaches
+                  logger.debug(f"File {base_file_name} does not match pattern {pattern}")
+                  return False
+              except Exception as e:
+                  logger.error(f"Error matching pattern '{pattern}' against '{file_name}': {e}")
+                  return False
+
+          def validate_file(file_name, file_content, destinations, name_patterns):
+              """Validate file against naming conventions and upload to appropriate destination."""
+              try:
+                  # Check for conventionA (index 1 in name_patterns)
+                  if len(name_patterns) > 1 and match_pattern(file_name, name_patterns[1]):
+                      logger.info(f"File {file_name} matches conventionA pattern: {name_patterns[1]}")
+                      # Upload to dest1 (first destination bucket)
+                      if len(destinations) > 0:
+                          upload_to_destination(file_name, file_content, destinations[0], '')
+
+                          # Update DynamoDB with processing status for matched files only
+                          processing_table = os.getenv('PROCESSING_STATUS_TABLE')
+                          if processing_table:
+                              update_processing_status(
+                                  file_name,
+                                  'COMPLETED',
+                                  {
+                                      'source_file': file_name,
+                                      'destination_bucket': destinations[0],
+                                      'processing_type': 'convention_a',
+                                      'pattern': name_patterns[1],
+                                      'timestamp': datetime.now().isoformat()
+                                  }
+                              )
+                          return True
+
+                  # Check for conventionB (index 2 in name_patterns)
+                  elif len(name_patterns) > 2 and match_pattern(file_name, name_patterns[2]):
+                      logger.info(f"File {file_name} matches conventionB pattern: {name_patterns[2]}")
+                      # Upload to dest2 (second destination bucket)
+                      if len(destinations) > 1:
+                          upload_to_destination(file_name, file_content, destinations[1], '')
+
+                          # Update DynamoDB with processing status for matched files only
+                          processing_table = os.getenv('PROCESSING_STATUS_TABLE')
+                          if processing_table:
+                              update_processing_status(
+                                  file_name,
+                                  'COMPLETED',
+                                  {
+                                      'source_file': file_name,
+                                      'destination_bucket': destinations[1],
+                                      'processing_type': 'convention_b',
+                                      'pattern': name_patterns[2],
+                                      'timestamp': datetime.now().isoformat()
+                                  }
+                              )
+                          return True
+
+                  # Only log at debug level for non-matching files
+                  logger.debug(f"File {file_name} did not match any convention pattern")
+                  return False
+              except Exception as e:
+                  logger.error(f"Error validating file {file_name}: {e}")
+
+                  # Only update DynamoDB for errors on files that matched a pattern
+                  # This reduces noise in the DynamoDB table
+                  if match_pattern(file_name, name_patterns[0]):
+                      processing_table = os.getenv('PROCESSING_STATUS_TABLE')
+                      if processing_table:
+                          update_processing_status(
+                              file_name,
+                              'FAILED',
+                              {
+                                  'source_file': file_name,
+                                  'error': str(e),
+                                  'processing_type': 'validation',
+                                  'timestamp': datetime.now().isoformat()
+                              }
+                          )
+                  return False
+
+          def upload_to_destination(file_name, file_content, destination_bucket, destination_prefix):
+              """Upload file to destination bucket without preserving original folder structure."""
+              try:
+                  # Always use basename to ensure we don't preserve folder structure
+                  base_name = os.path.basename(file_name)
+                  destination_key = os.path.join(destination_prefix, base_name).lstrip('/')
+                  s3_client.upload_fileobj(BytesIO(file_content), destination_bucket, destination_key)
+                  logger.info(f"Uploaded {file_name} to {destination_bucket}/{destination_key} (original folder structure removed)")
+              except Exception as e:
+                  logger.error(f"Error uploading {file_name} to destination: {e}")
+                  raise
+
+          def wildcard_to_regex(pattern: str) -> str:
+              """
+              Convert a wildcard pattern to a regex pattern.
+              * -> .*
+              ? -> .
+              Escapes dots and other special regex characters.
+              """
+              try:
+                  # Handle empty patterns
+                  if not pattern:
+                      return "^$"
+
+                  # Create a more robust conversion
+                  regex_parts = []
+                  i = 0
+                  while i < len(pattern):
+                      char = pattern[i]
+                      if char == '*':
+                          regex_parts.append('.*')
+                      elif char == '?':
+                          regex_parts.append('.')
+                      elif char in '.+^$()[]{}|\\':
+                          # Escape special regex characters
+                          regex_parts.append('\\' + char)
+                      else:
+                          regex_parts.append(char)
+                      i += 1
+
+                  # Add anchors to match the entire string
+                  regex_pattern = f"^{''.join(regex_parts)}$"
+
+                  # Log the conversion for debugging
+                  logger.info(f"Treating '{pattern}' as wildcard pattern, converted to regex: '{regex_pattern}'")
+
+                  # Test if the pattern is valid
+                  re.compile(regex_pattern)
+                  return regex_pattern
+              except Exception as e:
+                  logger.warning(f"Regex error with pattern {pattern}: {e}. Trying alternative approaches.")
+                  try:
+                      # For patterns like *.pdf, create a simple regex that matches any filename with the given extension
+                      if pattern.startswith('*.'):
+                          ext = pattern[1:]
+                          fixed_pattern = f"^.*\\.{ext.lstrip('.')}$"
+                          logger.warning(f"Using file extension pattern: {fixed_pattern}")
+                          re.compile(fixed_pattern)
+                          return fixed_pattern
+                      elif '*' in pattern:
+                          # Replace * with .* and ? with . but be careful with escaping
+                          parts = []
+                          for char in pattern:
+                              if char == '*':
+                                  parts.append('.*')
+                              elif char == '?':
+                                  parts.append('.')
+                              elif char in '.+^$()[]{}|\\':
+                                  parts.append('\\' + char)
+                              else:
+                                  parts.append(char)
+                          fixed_pattern = f"^{''.join(parts)}$"
+                          logger.warning(f"Using fixed wildcard pattern: {fixed_pattern}")
+                          re.compile(fixed_pattern)
+                          return fixed_pattern
+                      else:
+                          # For simple patterns without wildcards, just escape special chars
+                          fixed_pattern = f"^{re.escape(pattern)}$"
+                          logger.warning(f"Using escaped pattern: {fixed_pattern}")
+                          re.compile(fixed_pattern)
+                          return fixed_pattern
+                  except Exception as e2:
+                      # If all else fails, use a very simple approach that will match the literal string
+                      logger.error(f"Failed to create regex pattern for {pattern}: {e2}. Using simple contains match.")
+                      return f".*{re.escape(pattern)}.*"
+
+          def parse_folder_mapping(mapping_json: str) -> Dict[str, List[str]]:
+              """Parse folder mapping configuration."""
+              try:
+                  mapping_dict = json.loads(mapping_json)
+                  # Convert string destinations to lists
+                  for key, value in mapping_dict.items():
+                      if isinstance(value, str):
+                          mapping_dict[key] = value.split(',')
+                  return mapping_dict
+              except json.JSONDecodeError as e:
+                  logger.error(f"Error parsing folder mapping: {e}")
+                  return {}
+
+          def parse_advanced_routing_rules(rules_json: str) -> Dict:
+              """Parse advanced routing rules configuration."""
+              try:
+                  # Try to parse as JSON first
+                  try:
+                      return json.loads(rules_json)
+                  except json.JSONDecodeError as e:
+                      # If JSON parsing fails, try to fix common regex escaping issues
+                      logger.warning(f"Initial JSON parsing failed: {e}. Attempting to fix regex escaping.")
+
+                      # Apply multiple fixes to handle different escaping issues
+                      fixed_json = rules_json
+
+                      # Fix 1: Replace \d with [0-9]
+                      fixed_json = re.sub(r'\\d', '[0-9]', fixed_json)
+
+                      # Fix 2: Replace \. with \\.
+                      fixed_json = re.sub(r'\\[.]', '\\\\.', fixed_json)
+
+                      # Fix 3: Replace any remaining single backslashes with double backslashes
+                      fixed_json = re.sub(r'(?<!\\)\\(?!\\)', '\\\\', fixed_json)
+
+                      logger.info(f"Attempting to parse fixed JSON: {fixed_json}")
+                      try:
+                          rules_dict = json.loads(fixed_json)
+                          logger.info("Successfully parsed JSON after fixing regex escaping.")
+                          return rules_dict
+                      except json.JSONDecodeError as e2:
+                          logger.error(f"Error parsing advanced routing rules even after fixing: {e2}")
+                          return {}
+              except Exception as e:
+                  logger.error(f"Unexpected error parsing advanced routing rules: {e}")
+                  return {}
+
+          def update_processing_status(file_key: str, status: str, metadata: Dict) -> None:
+              """Update processing status in DynamoDB."""
+              try:
+                  # Try both environment variables for backward compatibility
+                  table_name = os.getenv('DYNAMODB_TABLE_NAME') or os.getenv('PROCESSING_STATUS_TABLE')
+                  if not table_name:
+                      logger.warning("DynamoDB table name not provided in environment variables")
+                      return
+
+                  # Only log at debug level for routine updates
+                  if status in ['PROCESSING_STARTED', 'PATTERN_MISMATCH']:
+                      logger.debug(f"Updating processing status in DynamoDB table: {table_name}")
+                      logger.debug(f"File key: {file_key}, Status: {status}")
+                  else:
+                      logger.info(f"Updating processing status in DynamoDB table: {table_name}")
+                      logger.info(f"File key: {file_key}")
+                      logger.info(f"Status: {status}")
+                      logger.info(f"Metadata: {json.dumps(metadata, indent=2)}")
+
+                  # Calculate TTL (30 days from now)
+                  ttl = int((datetime.now() + timedelta(days=30)).timestamp())
+
+                  # Remove redundant 'destinations' field if 'destination_bucket' is present
+                  if 'destination_bucket' in metadata and 'destinations' in metadata:
+                      logger.debug(f"Removing redundant 'destinations' field from DynamoDB entry for {file_key}")
+                      metadata.pop('destinations', None)
+
+                  # Prepare item for DynamoDB
+                  item = {
+                      'file_key': {'S': file_key},
+                      'status': {'S': status},
+                      'timestamp': {'S': datetime.now().isoformat()},
+                      'TTL': {'N': str(ttl)}
+                  }
+
+                  # Add metadata with proper DynamoDB types
+                  for key, value in metadata.items():
+                      if isinstance(value, list):
+                          # Convert list to string for DynamoDB
+                          item[key] = {'S': json.dumps(value)}
+                      elif isinstance(value, dict):
+                          # Convert dict to string for DynamoDB
+                          item[key] = {'S': json.dumps(value)}
+                      elif isinstance(value, bool):
+                          # Store booleans as strings to avoid type conversion issues
+                          item[key] = {'S': str(value).lower()}
+                      elif isinstance(value, (int, float)):
+                          item[key] = {'N': str(value)}
+                      else:
+                          item[key] = {'S': str(value)}
+
+                  # Only log detailed item info for important statuses
+                  if status not in ['PROCESSING_STARTED', 'PATTERN_MISMATCH']:
+                      logger.info(f"Writing to DynamoDB table {table_name}: {json.dumps(item, indent=2)}")
+
+                  # Put item in DynamoDB
+                  dynamodb_client.put_item(
+                      TableName=table_name,
+                      Item=item
+                  )
+
+                  # Only log success for important statuses
+                  if status not in ['PROCESSING_STARTED', 'PATTERN_MISMATCH']:
+                      logger.info(f"Successfully updated processing status for {file_key}: {status}")
+                  else:
+                      logger.debug(f"Successfully updated processing status for {file_key}: {status}")
+              except Exception as e:
+                  logger.error(f"Error updating processing status: {e}")
+                  logger.error(f"Failed item: {json.dumps(metadata, indent=2)}")
+
+          def move_to_temp_bucket(source_bucket, file_key, temp_bucket):
+              """Move file to temporary bucket preserving structure."""
+              try:
+                  copy_source = {'Bucket': source_bucket, 'Key': file_key}
+                  s3_client.copy_object(CopySource=copy_source, Bucket=temp_bucket, Key=file_key)
+                  s3_client.delete_object(Bucket=source_bucket, Key=file_key)
+                  logger.info(f"Moved {file_key} to temp bucket and deleted from source bucket")
+              except Exception as e:
+                  logger.error(f"Error moving file to temp bucket: {e}")
+
+          def process_advanced_routing(source_bucket):
+              """Process files using advanced routing rules."""
+              logger.info("Processing files using Advanced Routing Rules")
+              advanced_rules = parse_advanced_routing_rules(os.environ.get('ADVANCED_ROUTING_RULES', '{}'))
+              processing_table = os.environ.get('PROCESSING_STATUS_TABLE')
+              # Note: SNS_TOPIC_ARN is not used here, as it's reserved for name pattern notifications
+              # Global notifications use GLOBAL_SNS_TOPIC_ARN instead
+              temp_bucket = os.environ.get('TEMP_BUCKET')
+
+              # Track processed files for batch notification
+              processed_files = []
+              any_file_processed = False
+
+              # Track files processed per folder for folder-specific notifications
+              folder_processed_files = {}
+
+              # Track files to be zipped together for folders with Zip=true
+              folder_files_to_zip = {}
+
+              for folder, rule in advanced_rules.items():
+                  prefix = locate_subdirectory(source_bucket, folder)
+                  if not prefix:
+                      logger.warning(f"Folder {folder} not found in bucket {source_bucket}")
+                      continue
+
+                  logger.info(f"Processing folder {folder} with prefix {prefix} using advanced routing rules")
+
+                  # Initialize tracking for this folder
+                  folder_processed_files[folder] = []
+
+                  # Check if we should zip files for this folder
+                  zip_file = rule.get('Zip', False)
+                  if zip_file:
+                      folder_files_to_zip[folder] = []
+
+                  # Get all files in the folder and its subfolders (recursive search)
+                  paginator = s3_client.get_paginator('list_objects_v2')
+                  for page in paginator.paginate(Bucket=source_bucket, Prefix=prefix):
+                      for obj in page.get('Contents', []):
+                          file_key = obj['Key']
+
+                          # Skip folders/directories
+                          if file_key.endswith('/'):
+                              continue
+
+                          # Log that we're processing a file from this folder (including subfolder path)
+                          relative_path = file_key[len(prefix):] if file_key.startswith(prefix) else file_key
+                          subfolder = os.path.dirname(relative_path)
+                          if subfolder:
+                              logger.info(f"Processing file in subfolder: {subfolder} of {folder}")
+                          else:
+                              logger.info(f"Processing file directly in folder: {folder}")
+
+                          # Get file content
+                          try:
+                              file_resp = s3_client.get_object(Bucket=source_bucket, Key=file_key)
+                              file_content = file_resp['Body'].read()
+                              base_name = os.path.basename(file_key)
+                              file_ext = os.path.splitext(base_name)[1]
+
+                              # Check if file matches any of the fileTypes patterns
+                              if 'fileTypes' in rule:
+                                  match_found = False
+                                  for pattern in rule['fileTypes']:
+                                      # If pattern starts with a dot, treat it as a file extension
+                                      if pattern.startswith('.'):
+                                          if file_ext == pattern:
+                                              match_found = True
+                                              logger.info(f"File {base_name} matches file extension {pattern}")
+                                              break
+                                      else:
+                                          # Otherwise, use our pattern matching function
+                                          if match_pattern(base_name, pattern):
+                                              match_found = True
+                                              logger.info(f"File {base_name} matches pattern {pattern}")
+                                              break
+
+                                  if not match_found:
+                                      logger.info(f"File {base_name} does not match any patterns in {rule['fileTypes']}")
+                                      continue
+
+                              # If we should zip files for this folder, collect them for later processing
+                              if zip_file:
+                                  folder_files_to_zip[folder].append({
+                                      'file_key': file_key,
+                                      'file_content': file_content,
+                                      'base_name': base_name
+                                  })
+                                  continue  # Skip individual processing for now
+
+                              # Process the file according to the rule
+                              try:
+                                  # Check if we should apply timestamp
+                                  use_timestamp = rule.get('timestamp', False)
+
+                                  # Check if we should zip the file
+                                  zip_file = rule.get('Zip', False)
+                                  zip_type = rule.get('ZipType', 'zip')
+                                  unzipped = rule.get('Unzipped', False)
+
+                                  # Process destinations
+                                  destinations_list = []
+                                  for dest in rule['destinations']:
+                                      bucket, prefix = dest.split('/', 1) if '/' in dest else (dest, '')
+
+                                      # Apply timestamp if needed
+                                      if use_timestamp:
+                                          base_name = os.path.basename(file_key)
+                                          new_key = rename_file_with_timestamp(base_name)
+                                      else:
+                                          new_key = os.path.basename(file_key)
+
+                                      # Add destination to list - don't preserve original folder structure
+                                      destinations_list.append((bucket, os.path.join(prefix, new_key).lstrip('/')))
+
+                                  # Upload to all destinations
+                                  for dest_bucket, dest_key in destinations_list:
+                                      if zip_file:
+                                          # Create a zip/tar file
+                                          if zip_type.lower() == 'tar':
+                                              # Create tar file
+                                              tar_buffer = BytesIO()
+                                              with tarfile.open(fileobj=tar_buffer, mode='w') as tar:
+                                                  tarinfo = tarfile.TarInfo(os.path.basename(file_key))
+                                                  tarinfo.size = len(file_content)
+                                                  tar.addfile(tarinfo, BytesIO(file_content))
+                                              tar_buffer.seek(0)
+                                              s3_client.upload_fileobj(tar_buffer, dest_bucket, dest_key)
+                                          else:
+                                              # Create zip file
+                                              zip_buffer = BytesIO()
+                                              with zipfile.ZipFile(zip_buffer, 'w') as zip_file:
+                                                  zip_file.writestr(os.path.basename(file_key), file_content)
+                                              zip_buffer.seek(0)
+                                              s3_client.upload_fileobj(zip_buffer, dest_bucket, dest_key)
+                                      else:
+                                          # Upload file as is
+                                          s3_client.upload_fileobj(BytesIO(file_content), dest_bucket, dest_key)
+
+                                      logger.info(f"Uploaded {file_key} to {dest_bucket}/{dest_key}")
+
+                                  # If unzipped is true and file is a zip/tar, extract and upload contents
+                                  if unzipped and (file_key.endswith('.zip') or file_key.endswith('.tar')):
+                                      extracted_files = []
+                                      if file_key.endswith('.zip'):
+                                          with zipfile.ZipFile(BytesIO(file_content)) as z:
+                                              for extracted_file_name in z.namelist():
+                                                  if not extracted_file_name.endswith('/'):
+                                                      extracted_content = z.read(extracted_file_name)
+                                                      for dest_bucket, _ in destinations_list:
+                                                          # Apply timestamp to extracted files if needed
+                                                          # Get just the base filename without folder structure
+                                                          base_filename = os.path.basename(extracted_file_name)
+
+                                                          if use_timestamp:
+                                                              timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+                                                              file_name, file_ext = os.path.splitext(base_filename)
+                                                              timestamped_name = f"{file_name}_{timestamp}{file_ext}"
+                                                              # Don't preserve original folder structure - upload directly to destination
+                                                              extracted_key = timestamped_name
+                                                              if prefix:
+                                                                  extracted_key = os.path.join(prefix, timestamped_name).lstrip('/')
+                                                          else:
+                                                              # Don't preserve original folder structure - upload directly to destination
+                                                              extracted_key = base_filename
+                                                              if prefix:
+                                                                  extracted_key = os.path.join(prefix, base_filename).lstrip('/')
+
+                                                          s3_client.upload_fileobj(BytesIO(extracted_content), dest_bucket, extracted_key)
+                                                          logger.info(f"Extracted and uploaded {extracted_file_name} to {dest_bucket}/{extracted_key} (original folder structure removed)")
+                                                          extracted_files.append({
+                                                              'file_key': extracted_key,
+                                                              'destination': f"{dest_bucket}/{extracted_key}"
+                                                          })
+                                      elif file_key.endswith('.tar'):
+                                          with tarfile.open(fileobj=BytesIO(file_content)) as t:
+                                              for member in t.getmembers():
+                                                  if member.isfile():
+                                                      extracted_content = t.extractfile(member).read()
+                                                      for dest_bucket, _ in destinations_list:
+                                                          # Apply timestamp to extracted files if needed
+                                                          # Get just the base filename without folder structure
+                                                          base_filename = os.path.basename(member.name)
+
+                                                          if use_timestamp:
+                                                              timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+                                                              file_name, file_ext = os.path.splitext(base_filename)
+                                                              timestamped_name = f"{file_name}_{timestamp}{file_ext}"
+                                                              # Don't preserve original folder structure - upload directly to destination
+                                                              extracted_key = timestamped_name
+                                                              if prefix:
+                                                                  extracted_key = os.path.join(prefix, timestamped_name).lstrip('/')
+                                                          else:
+                                                              # Don't preserve original folder structure - upload directly to destination
+                                                              extracted_key = base_filename
+                                                              if prefix:
+                                                                  extracted_key = os.path.join(prefix, base_filename).lstrip('/')
+
+                                                          s3_client.upload_fileobj(BytesIO(extracted_content), dest_bucket, extracted_key)
+                                                          logger.info(f"Extracted and uploaded {member.name} to {dest_bucket}/{extracted_key} (original folder structure removed)")
+                                                          extracted_files.append({
+                                                              'file_key': extracted_key,
+                                                              'destination': f"{dest_bucket}/{extracted_key}"
+                                                          })
+
+                                      # If we extracted files, update DynamoDB for each extracted file
+                                      if extracted_files and processing_table and unzipped:
+                                          for extracted_file in extracted_files:
+                                              dest_parts = extracted_file['destination'].split('/', 1)
+                                              dest_bucket = dest_parts[0]
+                                              dest_key = dest_parts[1] if len(dest_parts) > 1 else ''
+
+                                              update_processing_status(
+                                                  extracted_file['file_key'],
+                                                  'EXTRACTION_COMPLETED',
+                                                  {
+                                                      'source_bucket': source_bucket,
+                                                      'source_file': file_key,
+                                                      'destination': extracted_file['destination'],
+                                                      'destination_bucket': dest_bucket,
+                                                      'processing_type': 'advanced_routing_extraction',
+                                                      'rule': json.dumps(rule),
+                                                      'timestamp': datetime.now().isoformat(),
+                                                      'timestamp_applied': str(use_timestamp).lower(),
+                                                      'parent_file': file_key
+                                                  }
+                                              )
+
+                                  # Track processed file
+                                  file_info = {
+                                      'file_key': file_key,
+                                      'destinations': [f"{d[0]}/{d[1]}" for d in destinations_list],
+                                      'timestamp_applied': use_timestamp
+                                  }
+                                  processed_files.append(file_info)
+                                  folder_processed_files[folder].append(file_info)
+                                  any_file_processed = True
+
+                                  # Update DynamoDB
+                                  if processing_table:
+                                      update_processing_status(
+                                          file_key,
+                                          'COMPLETED',
+                                          {
+                                              'source_bucket': source_bucket,
+                                              'source_file': file_key,
+                                              'destinations': [f"{d[0]}/{d[1]}" for d in destinations_list],
+                                              'destination_bucket': ','.join([d[0] for d in destinations_list]),
+                                              'processing_type': 'advanced_routing',
+                                              'rule': json.dumps(rule),
+                                              'timestamp': datetime.now().isoformat(),
+                                              'timestamp_applied': str(use_timestamp).lower()
+                                          }
+                                      )
+
+                                  # Delete source file after successful processing
+                                  s3_client.delete_object(Bucket=source_bucket, Key=file_key)
+                                  logger.info(f"Deleted source file {file_key} after processing")
+
+                              except Exception as e:
+                                  logger.error(f"Error processing file with advanced rules: {e}")
+                                  if processing_table:
+                                      update_processing_status(
+                                          file_key,
+                                          'FAILED',
+                                          {
+                                              'source_bucket': source_bucket,
+                                              'source_file': file_key,
+                                              'error': str(e),
+                                              'destination_bucket': '',
+                                              'processing_type': 'advanced_routing',
+                                              'rule': json.dumps(rule),
+                                              'timestamp': datetime.now().isoformat()
+                                          }
+                                      )
+                                  # Move to temp bucket if there's an error
+                                  move_to_temp_bucket(source_bucket, file_key, temp_bucket)
+                          except Exception as e:
+                              logger.error(f"Error getting file content for {file_key}: {e}")
+                              continue
+
+                  # Process collected files for zipping if needed
+                  if folder in folder_files_to_zip and folder_files_to_zip[folder]:
+                      files_to_zip = folder_files_to_zip[folder]
+                      if files_to_zip:
+                          logger.info(f"Processing {len(files_to_zip)} collected files for zipping in folder {folder}")
+
+                          # Check if we should apply timestamp
+                          use_timestamp = rule.get('timestamp', False)
+                          zip_type = rule.get('ZipType', 'zip')
+
+                          # Create a timestamp for the zip file name
+                          timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+
+                          # Create a zip file name based on the folder
+                          if use_timestamp:
+                              zip_file_name = f"{folder}_files_{timestamp}.{zip_type}"
+                          else:
+                              zip_file_name = f"{folder}_files.{zip_type}"
+
+                          # Process destinations
+                          destinations_list = []
+                          for dest in rule['destinations']:
+                              bucket, prefix = dest.split('/', 1) if '/' in dest else (dest, '')
+                              destinations_list.append((bucket, os.path.join(prefix, zip_file_name).lstrip('/')))
+
+                          # Create the zip/tar file
+                          if zip_type.lower() == 'tar':
+                              # Create tar file
+                              tar_buffer = BytesIO()
+                              with tarfile.open(fileobj=tar_buffer, mode='w') as tar:
+                                  for file_info in files_to_zip:
+                                      tarinfo = tarfile.TarInfo(file_info['base_name'])
+                                      tarinfo.size = len(file_info['file_content'])
+                                      tar.addfile(tarinfo, BytesIO(file_info['file_content']))
+                              tar_buffer.seek(0)
+
+                              # Upload to all destinations
+                              for dest_bucket, dest_key in destinations_list:
+                                  s3_client.upload_fileobj(tar_buffer, dest_bucket, dest_key)
+                                  logger.info(f"Uploaded tar archive containing {len(files_to_zip)} files to {dest_bucket}/{dest_key}")
+                          else:
+                              # Create zip file
+                              zip_buffer = BytesIO()
+                              with zipfile.ZipFile(zip_buffer, 'w') as zip_file:
+                                  for file_info in files_to_zip:
+                                      zip_file.writestr(file_info['base_name'], file_info['file_content'])
+                              zip_buffer.seek(0)
+
+                              # Upload to all destinations
+                              for dest_bucket, dest_key in destinations_list:
+                                  s3_client.upload_fileobj(zip_buffer, dest_bucket, dest_key)
+                                  logger.info(f"Uploaded zip archive containing {len(files_to_zip)} files to {dest_bucket}/{dest_key}")
+
+                          # Track processed files
+                          zipped_file_info = {
+                              'file_key': zip_file_name,
+                              'destinations': [f"{d[0]}/{d[1]}" for d in destinations_list],
+                              'timestamp_applied': use_timestamp,
+                              'contained_files': [f['file_key'] for f in files_to_zip]
+                          }
+                          processed_files.append(zipped_file_info)
+                          folder_processed_files[folder].append(zipped_file_info)
+                          any_file_processed = True
+
+                          # Update DynamoDB for the zip file
+                          if processing_table:
+                              update_processing_status(
+                                  zip_file_name,
+                                  'COMPLETED',
+                                  {
+                                      'source_bucket': source_bucket,
+                                      'source_files': json.dumps([f['file_key'] for f in files_to_zip]),
+                                      'destinations': [f"{d[0]}/{d[1]}" for d in destinations_list],
+                                      'destination_bucket': ','.join([d[0] for d in destinations_list]),
+                                      'processing_type': 'advanced_routing_zipped',
+                                      'rule': json.dumps(rule),
+                                      'timestamp': datetime.now().isoformat(),
+                                      'timestamp_applied': str(use_timestamp).lower(),
+                                      'file_count': len(files_to_zip)
+                                  }
+                              )
+
+                          # Delete source files after successful processing
+                          for file_info in files_to_zip:
+                              s3_client.delete_object(Bucket=source_bucket, Key=file_info['file_key'])
+                              logger.info(f"Deleted source file {file_info['file_key']} after adding to archive")
+
+              # Send folder-specific notifications with consolidated file lists
+              for folder, files in folder_processed_files.items():
+                  if files and folder in advanced_rules and 'notifications_arn' in advanced_rules[folder]:
+                      notification_arns = advanced_rules[folder]['notifications_arn'].split(',')
+                      for arn in notification_arns:
+                          if arn.strip():
+                              subject = f"Files processed with advanced routing rule for {folder}"
+                              message = json.dumps({
+                                  'folder': folder,
+                                  'timestamp': datetime.now().isoformat(),
+                                  'rule': advanced_rules[folder],
+                                  'processed_files': files
+                              }, indent=2)
+                              send_notification(subject, message, arn.strip())
+                              logger.info(f"Sent consolidated notification to {arn.strip()} for {len(files)} files in folder {folder}")
+
+              # Send a global notification if we have processed files and a global SNS topic
+              global_sns_topic_arn = os.getenv('GLOBAL_SNS_TOPIC_ARN')
+              if processed_files and global_sns_topic_arn:
+                  subject = "Advanced Routing Processing Complete"
+                  message = json.dumps({
+                      'processing_type': 'advanced_routing',
+                      'timestamp': datetime.now().isoformat(),
+                      'processed_files': processed_files
+                  }, indent=2)
+                  send_notification(subject, message, global_sns_topic_arn)
+                  logger.info("Sent global notification for all processed files")
+
+              return any_file_processed
+
+          def process_folder_mapping(source_bucket):
+              """Process files using folder mapping configuration."""
+              logger.info("Processing files using Folder Mapping")
+              folder_mapping = parse_folder_mapping(os.environ.get('FOLDER_MAPPING_CONFIG', '{}'))
+              processing_table = os.environ.get('PROCESSING_STATUS_TABLE')
+              # Note: SNS_TOPIC_ARN is not used here, as it's reserved for name pattern notifications
+              # Global notifications use GLOBAL_SNS_TOPIC_ARN instead
+              temp_bucket = os.environ.get('TEMP_BUCKET')
+
+              # Track processed files for batch notification
+              processed_files = []
+              any_file_processed = False
+
+              # Get list of folders to process
+              folders_to_process = set()
+              for key in folder_mapping.keys():
+                  folder = key.split(':')[0]
+                  folders_to_process.add(folder)
+
+              # Process each folder
+              for folder in folders_to_process:
+                  prefix = locate_subdirectory(source_bucket, folder)
+                  if not prefix:
+                      logger.warning(f"Folder {folder} not found in bucket {source_bucket}")
+                      continue
+
+                  logger.info(f"Processing folder {folder} with prefix {prefix} using folder mapping")
+
+                  # Get all files in the folder and its subfolders (recursive search)
+                  paginator = s3_client.get_paginator('list_objects_v2')
+                  for page in paginator.paginate(Bucket=source_bucket, Prefix=prefix):
+                      for obj in page.get('Contents', []):
+                          file_key = obj['Key']
+
+                          # Skip folders/directories
+                          if file_key.endswith('/'):
+                              continue
+
+                          # Log that we're processing a file from this folder (including subfolder path)
+                          relative_path = file_key[len(prefix):] if file_key.startswith(prefix) else file_key
+                          subfolder = os.path.dirname(relative_path)
+                          if subfolder:
+                              logger.info(f"Processing file in subfolder: {subfolder} of {folder}")
+                          else:
+                              logger.info(f"Processing file directly in folder: {folder}")
+
+                          # Get file content
+                          try:
+                              file_resp = s3_client.get_object(Bucket=source_bucket, Key=file_key)
+                              file_content = file_resp['Body'].read()
+                              base_name = os.path.basename(file_key)
+
+                              # Check folder mapping
+                              destinations_list = []
+                              for key, dests in folder_mapping.items():
+                                  map_folder, pattern = key.split(':')
+
+                                  # Skip if folder doesn't match
+                                  if map_folder != folder:
+                                      continue
+
+                                  # Check if file matches the pattern
+                                  if match_pattern(base_name, pattern):
+                                      logger.info(f"File {base_name} matches pattern {pattern} for folder {folder}")
+                                      for dest in dests:
+                                          bucket, prefix = dest.split('/', 1) if '/' in dest else (dest, '')
+                                          # Don't preserve original folder structure - upload directly to destination
+                                          destinations_list.append((bucket, os.path.join(prefix, base_name).lstrip('/')))
+                                      break
+
+                              # If no destinations found, continue to next file
+                              if not destinations_list:
+                                  logger.info(f"No matching pattern found for file {base_name} in folder {folder}")
+                                  continue
+
+                              # Upload to all destinations
+                              try:
+                                  for dest_bucket, dest_key in destinations_list:
+                                      s3_client.upload_fileobj(BytesIO(file_content), dest_bucket, dest_key)
+                                      logger.info(f"Uploaded {file_key} to {dest_bucket}/{dest_key}")
+
+                                  # Track processed file
+                                  processed_files.append({
+                                      'file_key': file_key,
+                                      'destinations': [f"{d[0]}/{d[1]}" for d in destinations_list]
+                                  })
+                                  any_file_processed = True
+
+                                  # Update DynamoDB
+                                  if processing_table:
+                                      update_processing_status(
+                                          file_key,
+                                          'COMPLETED',
+                                          {
+                                              'source_bucket': source_bucket,
+                                              'source_file': file_key,
+                                              'destinations': [f"{d[0]}/{d[1]}" for d in destinations_list],
+                                              'destination_bucket': ','.join([d[0] for d in destinations_list]),
+                                              'processing_type': 'folder_mapping',
+                                              'folder': folder,
+                                              'timestamp': datetime.now().isoformat()
+                                          }
+                                      )
+
+                                  # Delete source file after successful processing
+                                  s3_client.delete_object(Bucket=source_bucket, Key=file_key)
+                                  logger.info(f"Deleted source file {file_key} after processing")
+
+                              except Exception as e:
+                                  logger.error(f"Error processing file with folder mapping: {e}")
+                                  if processing_table:
+                                      update_processing_status(
+                                          file_key,
+                                          'FAILED',
+                                          {
+                                              'source_bucket': source_bucket,
+                                              'source_file': file_key,
+                                              'error': str(e),
+                                              'destination_bucket': '',
+                                              'processing_type': 'folder_mapping',
+                                              'folder': folder,
+                                              'timestamp': datetime.now().isoformat()
+                                          }
+                                      )
+                                  # Move to temp bucket if there's an error
+                                  move_to_temp_bucket(source_bucket, file_key, temp_bucket)
+                          except Exception as e:
+                              logger.error(f"Error getting file content for {file_key}: {e}")
+                              continue
+
+              # Move non-matching files to temp bucket if no files were processed
+              if not any_file_processed and non_matching_files:
+                  logger.info(f"No files matched the folder mapping patterns. Moving {len(non_matching_files)} files to temp bucket.")
+                  for file_key in non_matching_files:
+                      move_to_temp_bucket(source_bucket, file_key, temp_bucket)
+
+              # Send a global notification if we have processed files and a global SNS topic
+              global_sns_topic_arn = os.getenv('GLOBAL_SNS_TOPIC_ARN')
+              if processed_files and global_sns_topic_arn:
+                  subject = "Folder Mapping Processing Complete"
+                  message = json.dumps({
+                      'processing_type': 'folder_mapping',
+                      'timestamp': datetime.now().isoformat(),
+                      'processed_files': processed_files
+                  }, indent=2)
+                  send_notification(subject, message, global_sns_topic_arn)
+                  logger.info("Sent global notification for all processed files")
+
+              return any_file_processed
+
+          def process_name_pattern(source_bucket, archive_bucket, temp_bucket, jmp_share_bucket, destination_buckets, name_patterns, encrypted_bucket):
+              """Process files using name pattern conventions."""
+              logger.info("Processing files using Name Pattern conventions")
+
+              # Track if any files matched the filenamepattern
+              any_file_matched = False
+              non_matching_files = []
+
+              # Get folder list from environment variable
+              folder_list = os.getenv('FOLDER_LIST', '').split(',') if os.getenv('FOLDER_LIST') else []
+
+              # First pass: check if any files match the filenamepattern across all folders
+              all_folders_to_process = []
+
+              # Collect all folders to process
+              if folder_list and folder_list[0]:
+                  # Process specified folders
+                  for folder in folder_list:
+                      folder = folder.strip()
+                      if not folder:
+                          continue
+
+                      prefix = locate_subdirectory(source_bucket, folder)
+                      if prefix is None:
+                          logger.warning(f"Folder {folder} not found in bucket {source_bucket}")
+                          continue
+
+                      all_folders_to_process.append((prefix, folder))
+              else:
+                  # Process entire bucket
+                  all_folders_to_process.append(("", "root"))
+
+              # Check if any files match the filenamepattern across all folders
+              for prefix, folder_name in all_folders_to_process:
+                  logger.info(f"Checking folder '{folder_name}' with prefix '{prefix}' for filenamepattern matches")
+
+                  # List objects in the folder
+                  paginator = s3_client.get_paginator('list_objects_v2')
+                  for page in paginator.paginate(Bucket=source_bucket, Prefix=prefix):
+                      if 'Contents' not in page:
+                          continue
+
+                      for obj in page['Contents']:
+                          file_key = obj['Key']
+
+                          # Skip directories
+                          if file_key.endswith('/'):
+                              continue
+
+                          # Check if file matches filenamepattern
+                          if match_pattern(file_key, name_patterns[0]):
+                              any_file_matched = True
+                              logger.info(f"Found file {file_key} matching filenamepattern {name_patterns[0]}")
+                              break
+
+                      if any_file_matched:
+                          break
+
+                  if any_file_matched:
+                      break
+
+              # If no files matched the filenamepattern across all folders, move all files to temp bucket
+              if not any_file_matched:
+                  logger.warning(f"No files matched the filenamepattern {name_patterns[0]} across all folders")
+
+                  # Move all files to temp bucket
+                  for prefix, folder_name in all_folders_to_process:
+                      paginator = s3_client.get_paginator('list_objects_v2')
+                      for page in paginator.paginate(Bucket=source_bucket, Prefix=prefix):
+                          if 'Contents' not in page:
+                              continue
+
+                          for obj in page['Contents']:
+                              file_key = obj['Key']
+
+                              # Skip directories
+                              if file_key.endswith('/'):
+                                  continue
+
+                              # Move file to temp bucket
+                              move_to_temp_bucket(source_bucket, file_key, temp_bucket)
+                              logger.info(f"Moved file {file_key} to temp bucket since no files matched the filenamepattern")
+              else:
+                  # Process files in specified folders or entire bucket
+                  if folder_list and folder_list[0]:
+                      # Process files in specified folders
+                      logger.info(f"Processing files in specified folders: {folder_list}")
+                      for folder in folder_list:
+                          folder = folder.strip()
+                          if not folder:
+                              continue
+
+                          prefix = locate_subdirectory(source_bucket, folder)
+                          if prefix is None:
+                              logger.warning(f"Folder {folder} not found in bucket {source_bucket}")
+                              continue
+
+                          logger.info(f"Processing folder: {folder} with prefix: {prefix}")
+                          folder_matched = process_files_in_folder(source_bucket, prefix, archive_bucket, temp_bucket,
+                                                jmp_share_bucket, destination_buckets, name_patterns,
+                                                None, encrypted_bucket, non_matching_files)  # Pass None for sns_topic_arn to prevent notifications per folder
+                          any_file_matched = any_file_matched or folder_matched
+                  else:
+                      # Process all files in the bucket
+                      logger.info(f"No folders specified, processing all files in bucket: {source_bucket}")
+                      any_file_matched = process_files_in_folder(source_bucket, "", archive_bucket, temp_bucket,
+                                            jmp_share_bucket, destination_buckets, name_patterns,
+                                            None, encrypted_bucket, non_matching_files)  # Pass None for sns_topic_arn to prevent notifications
+
+              # If no files matched across ALL folders, move non-matching files to temp bucket
+              if not any_file_matched and non_matching_files:
+                  logger.info(f"No files matched the filenamepattern across all folders. Moving {len(non_matching_files)} files to temp bucket.")
+                  for file_key in non_matching_files:
+                      move_to_temp_bucket(source_bucket, file_key, temp_bucket)
+
+              return any_file_matched
+
+          def lambda_handler(event, context):
+              """Main Lambda handler function."""
+              try:
+                  # Get environment variables
+                  source_bucket = os.getenv('SOURCE_BUCKET')
+                  folder_list = os.getenv('FOLDER_LIST', '').split(',') if os.getenv('FOLDER_LIST') else []
+                  archive_bucket = os.getenv('ARCHIVE_BUCKET')
+                  temp_bucket = os.getenv('TEMP_BUCKET')
+                  jmp_share_bucket = os.getenv('JMP_SHARE_BUCKET')
+                  destination_buckets = os.getenv('DESTINATION_BUCKETS', '').split(',') if os.getenv('DESTINATION_BUCKETS') else []
+                  name_patterns = os.getenv('NAME_PATTERNS', '').split(',') if os.getenv('NAME_PATTERNS') else []
+                  sns_topic_arn = os.getenv('SNS_TOPIC_ARN')
+                  encrypted_bucket = os.getenv('HARD_CODE_ENCRYPTED_BUCKET')
+                  processing_table = os.getenv('PROCESSING_STATUS_TABLE')
+                  processing_priority = os.getenv('PROCESSING_PRIORITY', 'ADVANCED_ROUTING_RULES')
+
+                  logger.info(f"Starting OI Job Lambda with parameters:")
+                  logger.info(f"Source Bucket: {source_bucket}")
+                  logger.info(f"Folder List: {folder_list}")
+                  logger.info(f"Name Patterns: {name_patterns}")
+                  logger.info(f"Processing Status Table: {processing_table}")
+                  logger.info(f"Processing Priority: {processing_priority}")
+
+                  # Validate required parameters
+                  if not source_bucket:
+                      raise ValueError("SOURCE_BUCKET environment variable is required")
+
+                  # Parse configurations with better error handling
+                  try:
+                      advanced_rules_str = os.getenv('ADVANCED_ROUTING_RULES', '{}')
+                      logger.info(f"Advanced Routing Rules string: {advanced_rules_str}")
+                      advanced_rules = parse_advanced_routing_rules(advanced_rules_str)
+                      logger.info(f"Parsed Advanced Routing Rules: {json.dumps(advanced_rules)}")
+                  except Exception as e:
+                      logger.error(f"Error parsing Advanced Routing Rules: {e}")
+                      advanced_rules = {}
+
+                  try:
+                      folder_mapping_str = os.getenv('FOLDER_MAPPING_CONFIG', '{}')
+                      logger.info(f"Folder Mapping string: {folder_mapping_str}")
+                      folder_mapping = parse_folder_mapping(folder_mapping_str)
+                      logger.info(f"Parsed Folder Mapping: {json.dumps(folder_mapping)}")
+                  except Exception as e:
+                      logger.error(f"Error parsing Folder Mapping: {e}")
+                      folder_mapping = {}
+
+                  # Count how many processing paths are configured
+                  enabled_paths = []
+                  if name_patterns and len(name_patterns) >= 3:
+                      enabled_paths.append('NAME_PATTERN')
+                  if folder_mapping:
+                      enabled_paths.append('FOLDER_MAPPING')
+                  if advanced_rules:
+                      enabled_paths.append('ADVANCED_ROUTING_RULES')
+
+                  logger.info(f"Enabled processing paths: {enabled_paths}")
+
+                  # Track if any files matched across all processing paths
+                  any_file_matched = False
+                  non_matching_files = []
+
+                  # Determine processing mode based on provided configurations
+                  if len(enabled_paths) == 0:
+                      logger.warning("No processing paths are enabled. Nothing to do.")
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps('No processing paths enabled')
+                      }
+                  elif len(enabled_paths) == 1:
+                      # Only one processing path is enabled, use it regardless of priority
+                      if 'NAME_PATTERN' in enabled_paths:
+                          logger.info("Using convention-based processing (only NAME_PATTERN is configured)")
+                          any_file_matched = process_name_pattern(source_bucket, archive_bucket, temp_bucket, jmp_share_bucket, destination_buckets, name_patterns, encrypted_bucket)
+                      elif 'FOLDER_MAPPING' in enabled_paths:
+                          logger.info("Using folder mapping processing (only FOLDER_MAPPING is configured)")
+                          any_file_matched = process_folder_mapping(source_bucket)
+                      elif 'ADVANCED_ROUTING_RULES' in enabled_paths:
+                          logger.info("Using advanced routing processing (only ADVANCED_ROUTING_RULES is configured)")
+                          any_file_matched = process_advanced_routing(source_bucket)
+                  else:
+                      # Multiple processing paths are enabled, use priority
+                      logger.info(f"Multiple processing paths enabled, using priority: {processing_priority}")
+
+                      # Define processing paths and their default priorities
+                      processing_paths = {}
+
+                      # Only include enabled paths
+                      if 'NAME_PATTERN' in enabled_paths:
+                          processing_paths['NAME_PATTERN'] = {
+                              'priority': 3,  # Lowest priority by default
+                              'function': lambda: process_name_pattern(source_bucket, archive_bucket, temp_bucket, jmp_share_bucket, destination_buckets, name_patterns, encrypted_bucket)
+                          }
+
+                      if 'ADVANCED_ROUTING_RULES' in enabled_paths:
+                          processing_paths['ADVANCED_ROUTING_RULES'] = {
+                              'priority': 1,  # Highest priority by default
+                              'function': lambda: process_advanced_routing(source_bucket)
+                          }
+
+                      if 'FOLDER_MAPPING' in enabled_paths:
+                          processing_paths['FOLDER_MAPPING'] = {
+                              'priority': 2,  # Medium priority by default
+                              'function': lambda: process_folder_mapping(source_bucket)
+                          }
+
+                      # Set priority based on user selection
+                      if processing_priority == 'FOLDER_MAPPING':
+                          if 'FOLDER_MAPPING' in processing_paths:
+                              processing_paths['FOLDER_MAPPING']['priority'] = 1
+                          if 'ADVANCED_ROUTING_RULES' in processing_paths:
+                              processing_paths['ADVANCED_ROUTING_RULES']['priority'] = 2
+                          if 'NAME_PATTERN' in processing_paths:
+                              processing_paths['NAME_PATTERN']['priority'] = 3
+                      elif processing_priority == 'NAME_PATTERN':
+                          if 'NAME_PATTERN' in processing_paths:
+                              processing_paths['NAME_PATTERN']['priority'] = 1
+                          if 'ADVANCED_ROUTING_RULES' in processing_paths:
+                              processing_paths['ADVANCED_ROUTING_RULES']['priority'] = 2
+                          if 'FOLDER_MAPPING' in processing_paths:
+                              processing_paths['FOLDER_MAPPING']['priority'] = 3
+                      else:  # ADVANCED_ROUTING_RULES (default)
+                          if 'ADVANCED_ROUTING_RULES' in processing_paths:
+                              processing_paths['ADVANCED_ROUTING_RULES']['priority'] = 1
+                          if 'FOLDER_MAPPING' in processing_paths:
+                              processing_paths['FOLDER_MAPPING']['priority'] = 2
+                          if 'NAME_PATTERN' in processing_paths:
+                              processing_paths['NAME_PATTERN']['priority'] = 3
+
+                      # Sort processing paths based on priority
+                      sorted_paths = sorted(
+                          processing_paths.items(),
+                          key=lambda x: x[1]['priority']
+                      )
+
+                      # Process all paths in a single execution
+                      all_processed_paths = []
+
+                      # Process each path in priority order
+                      for path_name, path_info in sorted_paths:
+                          logger.info(f"Processing files using {path_name} (priority {path_info['priority']})")
+
+                          try:
+                              # Call the function for this path
+                              path_matched = path_info['function']()
+                              any_file_matched = any_file_matched or path_matched
+
+                              # Mark this path as processed
+                              all_processed_paths.append(path_name)
+                              logger.info(f"Successfully processed files using {path_name}")
+
+                          except Exception as e:
+                              logger.error(f"Error processing files with {path_name}: {str(e)}")
+                              continue
+
+                      logger.info(f"Completed processing all paths: {all_processed_paths}")
+
+                  # Send a single notification if no files matched across all processing paths
+                  # For NAME_PATTERN processing, use SNS_TOPIC_ARN
+                  # For other processing paths, use GLOBAL_SNS_TOPIC_ARN
+                  if not any_file_matched:
+                      # Determine which SNS topic to use based on which processing paths were enabled
+                      if len(enabled_paths) == 1 and 'NAME_PATTERN' in enabled_paths:
+                          # Only NAME_PATTERN was enabled, use SNS_TOPIC_ARN
+                          if sns_topic_arn:
+                              # Send a brief notification without listing all unmatched files
+                              message = f"No files matched the filename pattern: {name_patterns[0]} across the specified folders."
+
+                              send_notification(
+                                  "Files do not match filename pattern",
+                                  message,
+                                  sns_topic_arn
+                              )
+                      else:
+                          # Multiple processing paths or non-NAME_PATTERN paths were enabled
+                          global_sns_topic_arn = os.getenv('GLOBAL_SNS_TOPIC_ARN')
+                          if global_sns_topic_arn:
+                              # Send a brief notification without listing all unmatched files
+                              message = f"No files matched any patterns across all processing paths."
+
+                              send_notification(
+                                  "Files do not match any patterns",
+                                  message,
+                                  global_sns_topic_arn
+                              )
+
+                  # Cleanup EventBridge rule if needed
+                  eventbridge_rule_name = os.getenv('EVENTBRIDGE_RULE_NAME')
+                  rule_expression = os.getenv('RULE')
+                  if eventbridge_rule_name and rule_expression == 'cron(0/1 * * * ? *)':
+                      try:
+                          logger.info(f"Cleaning up EventBridge rule: {eventbridge_rule_name}")
+                          eventbridge_client.remove_targets(Rule=eventbridge_rule_name, Ids=['TargetFunction'])
+                          eventbridge_client.delete_rule(Name=eventbridge_rule_name)
+                          logger.info(f"EventBridge rule {eventbridge_rule_name} removed and deleted.")
+                      except Exception as e:
+                          logger.error(f"Error cleaning up EventBridge rule: {e}")
+
+                  # We no longer log execution completion to DynamoDB
+              except Exception as e:
+                  logger.error(f"Unexpected error in lambda_handler: {e}")
+
+                  # We no longer log execution errors to DynamoDB
+                  raise
+
+          def process_files_in_folder(source_bucket, prefix, archive_bucket, temp_bucket,
+                                    jmp_share_bucket, destination_buckets, name_patterns,
+                                    sns_topic_arn, encrypted_bucket, non_matching_files=None):
+              """Process all files in a folder according to the workflow."""
+              try:
+                  # Initialize tracking variables
+                  any_file_matched = False
+                  if non_matching_files is None:
+                      non_matching_files = []
+
+                  # First, collect all files and check if they match the filenamepattern
+                  all_files = []
+                  matching_files = []
+                  non_matching_file_keys = []
+
+                  processing_table = os.getenv('PROCESSING_STATUS_TABLE')
+                  paginator = s3_client.get_paginator('list_objects_v2')
+
+                  # Step 1: Collect all files and check if they match the filenamepattern
+                  for page in paginator.paginate(Bucket=source_bucket, Prefix=prefix):
+                      for obj in page.get('Contents', []):
+                          file_key = obj['Key']
+
+                          # Skip folders/directories
+                          if file_key.endswith('/'):
+                              continue
+
+                          # We'll only update DynamoDB for files that match the pattern
+                          # This will be done after we check the pattern
+
+                          # Get file content
+                          file_resp = s3_client.get_object(Bucket=source_bucket, Key=file_key)
+                          file_content = file_resp['Body'].read()
+
+                          # Check if file matches filenamepattern (index 0 in name_patterns)
+                          if match_pattern(file_key, name_patterns[0]):
+                              logger.info(f"File {file_key} matches filenamepattern: {name_patterns[0]}")
+                              matching_files.append((file_key, file_content))
+                              any_file_matched = True
+
+                              # Only update DynamoDB for matching files
+                              if processing_table:
+                                  update_processing_status(
+                                      file_key,
+                                      'PATTERN_MATCH',
+                                      {
+                                          'source_bucket': source_bucket,
+                                          'source_file': file_key,
+                                          'pattern': name_patterns[0],
+                                          'processing_type': 'validation',
+                                          'timestamp': datetime.now().isoformat()
+                                      }
+                                  )
+                          else:
+                              # Just log at debug level and track for notification
+                              logger.debug(f"File {file_key} does not match filenamepattern: {name_patterns[0]}")
+                              non_matching_file_keys.append(file_key)
+                              non_matching_files.append(file_key)
+
+                  # Step 2: If no files matched, just log it and collect non-matching files
+                  # We'll only move files to temp bucket if no files match across ALL folders
+                  if not any_file_matched:
+                      logger.info(f"No files matched the filenamepattern in folder with prefix '{prefix}'. Collected {len(non_matching_file_keys)} non-matching files.")
+                      return False
+
+                  # Step 3: Process all matching files
+                  for file_key, file_content in matching_files:
+                      try:
+                          # Step 2: File matches filenamepattern, find encrypted version
+                          encrypted_key = find_encrypted_file(file_key, encrypted_bucket)
+                          if encrypted_key:
+                              # Get encrypted file content
+                              encrypted_resp = s3_client.get_object(Bucket=encrypted_bucket, Key=encrypted_key)
+                              encrypted_content = encrypted_resp['Body'].read()
+
+                              # Upload encrypted file to archive bucket with timestamp
+                              archived_key = upload_to_archive_bucket_preserving_structure(
+                                  encrypted_content, encrypted_key, archive_bucket
+                              )
+
+                              # Update DynamoDB with archive status
+                              if processing_table:
+                                  update_processing_status(
+                                      file_key,
+                                      'ARCHIVED',
+                                      {
+                                          'source_bucket': source_bucket,
+                                          'source_file': file_key,
+                                          'encrypted_key': encrypted_key,
+                                          'archived_key': archived_key,
+                                          'archive_bucket': archive_bucket,
+                                          'processing_type': 'archiving',
+                                          'timestamp': datetime.now().isoformat()
+                                      }
+                                  )
+
+                              # Upload decrypted file to JMP Share bucket (without renaming)
+                              if jmp_share_bucket:
+                                  upload_to_destination(file_key, file_content, jmp_share_bucket, '')
+
+                                  # Update DynamoDB with JMP Share upload status
+                                  if processing_table:
+                                      update_processing_status(
+                                          file_key,
+                                          'JMP_SHARE_UPLOADED',
+                                          {
+                                              'source_bucket': source_bucket,
+                                              'source_file': file_key,
+                                              'jmp_share_bucket': jmp_share_bucket,
+                                              'processing_type': 'jmp_share',
+                                              'timestamp': datetime.now().isoformat()
+                                          }
+                                      )
+                          else:
+                              logger.warning(f"No encrypted version found for {file_key}")
+
+                              # Update DynamoDB with no encrypted version status
+                              if processing_table:
+                                  update_processing_status(
+                                      file_key,
+                                      'NO_ENCRYPTED_VERSION',
+                                      {
+                                          'source_bucket': source_bucket,
+                                          'source_file': file_key,
+                                          'encrypted_bucket': encrypted_bucket,
+                                          'processing_type': 'encryption_check',
+                                          'timestamp': datetime.now().isoformat()
+                                      }
+                                  )
+
+                          # Step 3: Process the file (both archive and non-archive)
+                          if file_key.endswith('.zip') or file_key.endswith('.tar'):
+                              # Process archive file
+                              extract_and_validate(file_key, file_content, destination_buckets, name_patterns)
+                          else:
+                              # Process non-archive file
+                              logger.info(f"Processing non-archive file: {file_key}")
+
+                              # Check if the file matches conventionA pattern
+                              if len(name_patterns) > 1 and match_pattern(file_key, name_patterns[1]):
+                                  logger.info(f"File {file_key} matches conventionA pattern: {name_patterns[1]}")
+
+                                  # Add timestamp to filename
+                                  base_file_name = os.path.basename(file_key)
+                                  timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                                  file_name_parts = os.path.splitext(base_file_name)
+                                  timestamped_file_name = f"{file_name_parts[0]}_{timestamp}{file_name_parts[1]}"
+
+                                  # Process conventionA match - don't preserve original folder structure
+                                  if len(destination_buckets) > 0:
+                                      upload_to_destination(timestamped_file_name, file_content, destination_buckets[0], '')
+                                      logger.info(f"File {file_key} matches conventionA, uploaded as {timestamped_file_name} to {destination_buckets[0]}")
+
+                                      # Update DynamoDB with status
+                                      if processing_table:
+                                          update_processing_status(
+                                              timestamped_file_name,
+                                              'COMPLETED',
+                                              {
+                                                  'source_bucket': source_bucket,
+                                                  'source_file': file_key,
+                                                  'destination': f"{destination_buckets[0]}/{timestamped_file_name}",
+                                                  'destination_bucket': destination_buckets[0],
+                                                  'processing_type': 'name_pattern',
+                                                  'rule': f"conventionA: {name_patterns[1]}",
+                                                  'timestamp': datetime.now().isoformat(),
+                                                  'timestamp_applied': 'true'
+                                              }
+                                          )
+                              # Only check conventionB if this file didn't match conventionA
+                              elif len(name_patterns) > 2 and match_pattern(file_key, name_patterns[2]):
+                                  logger.info(f"File {file_key} matches conventionB pattern: {name_patterns[2]}")
+
+                                  # Add timestamp to filename
+                                  base_file_name = os.path.basename(file_key)
+                                  timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                                  file_name_parts = os.path.splitext(base_file_name)
+                                  timestamped_file_name = f"{file_name_parts[0]}_{timestamp}{file_name_parts[1]}"
+
+                                  # Process conventionB match - don't preserve original folder structure
+                                  if len(destination_buckets) > 1:
+                                      upload_to_destination(timestamped_file_name, file_content, destination_buckets[1], '')
+                                      logger.info(f"File {file_key} matches conventionB, uploaded as {timestamped_file_name} to {destination_buckets[1]}")
+
+                                      # Update DynamoDB with status
+                                      if processing_table:
+                                          update_processing_status(
+                                              timestamped_file_name,
+                                              'COMPLETED',
+                                              {
+                                                  'source_bucket': source_bucket,
+                                                  'source_file': file_key,
+                                                  'destination': f"{destination_buckets[1]}/{timestamped_file_name}",
+                                                  'destination_bucket': destination_buckets[1],
+                                                  'processing_type': 'name_pattern',
+                                                  'rule': f"conventionB: {name_patterns[2]}",
+                                                  'timestamp': datetime.now().isoformat(),
+                                                  'timestamp_applied': 'true'
+                                              }
+                                          )
+                              else:
+                                  # File matched filenamepattern but not conventionA or conventionB
+                                  logger.info(f"File {file_key} matched filenamepattern but not any convention pattern")
+
+                          # Step 5: Delete file from source bucket after processing
+                          s3_client.delete_object(Bucket=source_bucket, Key=file_key)
+                          logger.info(f"Deleted {file_key} from source bucket after processing")
+
+                          # Update DynamoDB with processing completion status
+                          if processing_table:
+                              update_processing_status(
+                                  file_key,
+                                  'PROCESSING_COMPLETED',
+                                  {
+                                      'source_bucket': source_bucket,
+                                      'source_file': file_key,
+                                      'processing_type': 'completion',
+                                      'timestamp': datetime.now().isoformat()
+                                  }
+                              )
+                      except Exception as e:
+                          logger.error(f"Error processing file {file_key}: {e}")
+
+                          # Only update DynamoDB for errors on files that matched the pattern
+                          # This reduces noise in the DynamoDB table
+                          if processing_table and match_pattern(file_key, name_patterns[0]):
+                              update_processing_status(
+                                  file_key,
+                                  'PROCESSING_ERROR',
+                                  {
+                                      'source_bucket': source_bucket,
+                                      'source_file': file_key,
+                                      'error': str(e),
+                                      'processing_type': 'error',
+                                      'timestamp': datetime.now().isoformat()
+                                  }
+                              )
+
+                          # Move to temp bucket if there's an error
+                          move_to_temp_bucket(source_bucket, file_key, temp_bucket)
+
+                  return any_file_matched
+              except Exception as e:
+                  logger.error(f"Error processing folder with prefix {prefix}: {e}")
+
+                  # Update DynamoDB with processing error status
+                  if processing_table and 'file_key' in locals():
+                      update_processing_status(
+                          file_key,
+                          'PROCESSING_ERROR',
+                          {
+                              'source_bucket': source_bucket,
+                              'source_file': file_key,
+                              'error': str(e),
+                              'processing_type': 'error',
+                              'timestamp': datetime.now().isoformat()
+                          }
+                      )
+
+                  # Move to temp bucket if there's an error
+                  if 'file_key' in locals() and 'source_bucket' in locals():
+                      move_to_temp_bucket(source_bucket, file_key, temp_bucket)
+                  raise
+
+      Environment:
+        Variables:
+          SOURCE_BUCKET: !Ref SourceBucketName
+          FOLDER_LIST: !Ref FolderList
+          ARCHIVE_BUCKET: !Ref ArchiveBucketName
+          DESTINATION_BUCKETS: !Ref DestinationBuckets
+          NAME_PATTERNS: !Ref NamePatterns
+
+          TEMP_BUCKET: !Ref TempBucket
+          SNS_TOPIC_ARN: !Ref SNSTopicARN
+          HARD_CODE_ENCRYPTED_BUCKET: !Ref HardCodedEncryptedBucket
+          JMP_SHARE_BUCKET: !Ref JMPShareBucket
+          RULE: !Ref CronScheduleExpression
+          EVENTBRIDGE_RULE_NAME: !Sub ${AWS::StackName}-TriggerLambdaAtSpecificTime
+          PROCESSING_STATUS_TABLE: !Sub ${AWS::StackName}-processing-status
+          DYNAMODB_TABLE_NAME: !Sub ${AWS::StackName}-processing-status
+          PROCESSING_PRIORITY: !Ref ProcessingPriority
+          ADVANCED_ROUTING_RULES: !Ref AdvancedRoutingRules
+          FOLDER_MAPPING_CONFIG: !Ref FolderMappingConfig
+          GLOBAL_SNS_TOPIC_ARN: !Ref GlobalSNSTopicARN
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OIJobLambdaFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt OICronRule.Arn
+
+  OICronRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${AWS::StackName}-TriggerLambdaAtSpecificTime
+      ScheduleExpression: !Ref CronScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: TargetFunction
+          Arn: !GetAtt OIJobLambdaFunction.Arn
+
+  ProcessingStatusTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${AWS::StackName}-processing-status
+      AttributeDefinitions:
+        - AttributeName: file_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: file_key
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+      TimeToLiveSpecification:
+        AttributeName: TTL
+        Enabled: true
+
+
+
+Outputs:
+  LambdaFunctionArn:
+    Description: ARN of the Lambda function
+    Value: !GetAtt OIJobLambdaFunction.Arn
+
+  CronRuleName:
+    Description: Name of the EventBridge rule
+    Value: !Ref OICronRule
+
+  ProcessingStatusTableName:
+    Description: Name of the DynamoDB table for tracking file processing status
+    Value: !Sub ${AWS::StackName}-processing-status
